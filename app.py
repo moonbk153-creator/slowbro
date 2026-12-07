@@ -985,6 +985,21 @@ TARGET_DATA = load_tgt()
 today_str_kst = get_now_kst().strftime("%Y-%m-%d")
 ACTIVE_NOTICES = get_all_active_notices(today_str_kst)
 
+# 매일 한국 시간 자정 직후 한 번 앱을 다시 실행해 날짜 입력값을 갱신합니다.
+if st_autorefresh:
+    refresh_now_kst = get_now_kst()
+    next_midnight_kst = KST.localize(
+        datetime.combine(refresh_now_kst.date() + timedelta(days=1), datetime.min.time())
+    ) + timedelta(seconds=1)
+    midnight_refresh_ms = max(
+        1000,
+        int((next_midnight_kst - refresh_now_kst).total_seconds() * 1000),
+    )
+    st_autorefresh(
+        interval=midnight_refresh_ms,
+        key=f"midnight_date_refresh_{refresh_now_kst.date().isoformat()}",
+    )
+
 # ----------------------------------------------------
 # 3. 관리자 전용 메뉴 
 # ----------------------------------------------------
@@ -1577,11 +1592,17 @@ with tab_n:
     with st.container(border=True):
         cs1, cs2, cs3, cs4 = st.columns(4)
         today_for_entry = get_now_kst().date()
-        stored_main_date = st.session_state.get("main_date")
-        if isinstance(stored_main_date, datetime):
-            stored_main_date = stored_main_date.date()
-        if isinstance(stored_main_date, date_type) and stored_main_date > today_for_entry:
+        last_auto_date = st.session_state.get("_main_date_auto_day")
+        if last_auto_date != today_for_entry:
+            # 날짜가 바뀐 날 첫 실행에서 어제의 선택값을 오늘로 넘깁니다.
             st.session_state["main_date"] = today_for_entry
+            st.session_state["_main_date_auto_day"] = today_for_entry
+        else:
+            stored_main_date = st.session_state.get("main_date")
+            if isinstance(stored_main_date, datetime):
+                stored_main_date = stored_main_date.date()
+            if isinstance(stored_main_date, date_type) and stored_main_date > today_for_entry:
+                st.session_state["main_date"] = today_for_entry
         with cs1:
             prod_date_str = st.date_input(
                 "생산일 선택",
