@@ -77,6 +77,16 @@ def safe_date_parse(val):
     try: return pd.to_datetime(v).strftime("%Y-%m-%d")
     except: return v
 
+def production_date_is_after_today(value):
+    """생산일이 한국 기준 오늘 이후인지 확인합니다."""
+    parsed = safe_date_parse(value)
+    if not parsed:
+        return False
+    try:
+        return datetime.strptime(parsed, "%Y-%m-%d").date() > get_now_kst().date()
+    except (TypeError, ValueError):
+        return False
+
 def parse_excel_date(value):
     """엑셀 날짜 셀, 여러 날짜 문자열, Excel 일련번호를 YYYY-MM-DD로 바꿉니다."""
     if value is None:
@@ -771,6 +781,19 @@ def migrate_sqlite_database(uploaded_file):
         if not required_columns.issubset(set(record_columns)):
             missing = ", ".join(sorted(required_columns - set(record_columns)))
             raise ValueError(f"color_records에 필요한 열이 없습니다: {missing}")
+        future_migration_rows = []
+        for row_number, row in enumerate(records, start=1):
+            if production_date_is_after_today(row.get("production_date")):
+                record_id = row.get("id")
+                future_migration_rows.append(str(record_id) if record_id is not None else str(row_number))
+        if future_migration_rows:
+            shown_ids = ", ".join(future_migration_rows[:10])
+            more_count = len(future_migration_rows) - 10
+            suffix = f" 외 {more_count}건" if more_count > 0 else ""
+            raise ValueError(
+                f"백업에 오늘 이후 생산일로 된 기록이 {len(future_migration_rows)}건 있습니다 "
+                f"(고유번호/행: {shown_ids}{suffix}). 미래 날짜를 수정한 뒤 다시 이관해주세요."
+            )
 
         _, targets = read_table("target_history")
         _, notices = read_table("product_notices")
@@ -1008,6 +1031,19 @@ def admin_menu_dialog():
                     if st.button("🔄 선택 복구", key="admin_btn_unconfirm"):
                         update_checked_status(to_unchk, 0); st.cache_data.clear(); st.session_state['show_toast'] = "복구 완료!"; st.rerun()
         with t2:
+            if not history_df.empty:
+                today_for_admin = get_now_kst().date()
+                production_dates = pd.to_datetime(history_df['생산일'], errors='coerce').dt.date
+                future_records = history_df.loc[
+                    production_dates > today_for_admin,
+                    ['고유번호', '생산일', '입력일시', '제품명', '생산설비', '작업자'],
+                ]
+                if not future_records.empty:
+                    st.warning(
+                        f"오늘({today_for_admin:%Y-%m-%d}) 이후 생산일로 저장된 기록이 "
+                        f"{len(future_records)}건 있습니다. 아래 고유번호를 사용해 실제 생산일로 수정해주세요."
+                    )
+                    st.dataframe(future_records, hide_index=True, use_container_width=True)
             col1, col2 = st.columns(2)
             with col1:
                 tid = st.number_input("고유번호", min_value=1, key="admin_num_id")
@@ -1031,7 +1067,16 @@ def admin_menu_dialog():
                     if row:
                         try: def_date = datetime.strptime(row[2], "%Y-%m-%d").date()
                         except: def_date = get_now_kst().date()
-                        npd = st.date_input("생산일", value=def_date, key="admin_date_edit").strftime("%Y-%m-%d")
+                        today_for_edit = get_now_kst().date()
+                        edit_date_max = max(today_for_edit, def_date)
+                        if def_date > today_for_edit:
+                            st.warning("이 기록의 생산일이 오늘보다 뒤로 지정되어 있습니다. 실제 생산일(오늘 또는 이전 날짜)로 고쳐주세요.")
+                        npd = st.date_input(
+                            "생산일",
+                            value=def_date,
+                            max_value=edit_date_max,
+                            key=f"admin_date_edit_{tid}",
+                        ).strftime("%Y-%m-%d")
                         
                         opts = list(TARGET_DATA.keys())
                         if row[0] not in opts: opts.append(row[0])
@@ -1066,7 +1111,9 @@ def admin_menu_dialog():
                         
                         if st.button("✏️ 수정 완료", key="admin_btn_edit_record"):
                             tgt = get_historical_target(nprod, npd)
-                            if tgt is None:
+                            if production_date_is_after_today(npd):
+                                st.error("생산일은 오늘 이후 날짜로 저장할 수 없습니다. 실제 생산일을 오늘 또는 이전 날짜로 선택해주세요.")
+                            elif tgt is None:
                                 st.error("선택한 날짜에 적용되는 기준값이 없어 수정할 수 없습니다. 기준 이력을 먼저 등록해주세요.")
                             elif "120" in neq_clean and admin_discharge_method == "선택하세요":
                                 st.error("뷸러 120kg의 배출/보관 방식을 선택해주세요.")
@@ -1087,13 +1134,18 @@ def admin_menu_dialog():
                     if all(c in df_up.columns for c in ['생산일', '제품명', '생산설비', '작업자', '측정색도']):
                         conn = get_db_conn()
                         try:
-                            for _, r in df_up.iterrows():
+                            for excel_row_num, (_, r) in enumerate(df_up.iterrows(), start=2):
                                 if str(r['측정색도']).strip() in ['-', '', 'nan', 'None']: continue
                                 try: meas = float(str(r['측정색도']).strip())
                                 except: continue
                                 
                                 p_dt = safe_date_parse(r['생산일'])
                                 if not p_dt: continue 
+                                if production_date_is_after_today(p_dt):
+                                    raise ValueError(
+                                        f"엑셀 {excel_row_num}행의 생산일({p_dt})이 오늘 이후입니다. "
+                                        "미래 날짜를 수정한 뒤 다시 올려주세요. 이 파일의 기록은 저장하지 않았습니다."
+                                    )
                                 
                                 pd_name, eq, wk = str(r['제품명']).strip(), str(r['생산설비']).strip(), str(r['작업자']).strip()
                                 am = str(r.get('투입량', '')).strip() if '버닝' in eq.lower() else ("12kg" if "태환" in eq else "25kg" if "프로밧" in eq else "60kg" if "60" in eq else "125kg" if "120" in eq else "-")
@@ -1524,7 +1576,19 @@ tab_n, tab_q = st.tabs(["📋 일반 데이터 등록", "⚡ 진행 중인 라�
 with tab_n:
     with st.container(border=True):
         cs1, cs2, cs3, cs4 = st.columns(4)
-        with cs1: prod_date_str = st.date_input("생산일 선택", value=get_now_kst().date(), key="main_date").strftime("%Y-%m-%d")
+        today_for_entry = get_now_kst().date()
+        stored_main_date = st.session_state.get("main_date")
+        if isinstance(stored_main_date, datetime):
+            stored_main_date = stored_main_date.date()
+        if isinstance(stored_main_date, date_type) and stored_main_date > today_for_entry:
+            st.session_state["main_date"] = today_for_entry
+        with cs1:
+            prod_date_str = st.date_input(
+                "생산일 선택",
+                value=today_for_entry,
+                max_value=today_for_entry,
+                key="main_date",
+            ).strftime("%Y-%m-%d")
         with cs2: 
             selected_equipment = st.selectbox("생산 설비 선택", EQUIPMENT_LIST, key="main_equip")
             equip_clean = str(selected_equipment).lower().replace(" ", "")
@@ -1601,7 +1665,8 @@ with tab_n:
         with cs10:
             st.markdown("<br>", unsafe_allow_html=True)
             if st.button("데이터 등록하기", type="primary", use_container_width=True, key="main_btn_save"):
-                if not selected_product: st.warning("⚠️ 제품명을 먼저 선택해주세요!")
+                if production_date_is_after_today(prod_date_str): st.error("⚠️ 생산일은 오늘 이후 날짜로 등록할 수 없습니다.")
+                elif not selected_product: st.warning("⚠️ 제품명을 먼저 선택해주세요!")
                 elif not worker_name: st.warning("⚠️ 작업자 오류!")
                 elif target_value is None: st.error("⚠️ 선택한 생산일에 적용되는 기준값이 없어 등록할 수 없습니다.")
                 elif uses_buhler_silo and discharge_method == "선택하세요": st.error("⚠️ 뷸러 120kg의 배출/보관 방식을 선택해주세요.")
