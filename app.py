@@ -657,8 +657,24 @@ def load_from_db():
         df['특이사항'] = df['특이사항'].str.replace(r'\[기준값 변경 후 첫 생산\s*🔔\]\s*', '', regex=True)
         df['특이사항'] = df['특이사항'].str.replace("nan", "", regex=False).str.strip()
 
-        # 내부 연산용 시간 역순 정렬 (최신이 상단, 과거가 하단)
-        df = df.sort_values(by=['생산일', '입력일시', '고유번호'], ascending=[False, False, False]).reset_index(drop=True)
+        # 같은 제품·같은 설비별로 시간순 직전 생산일과 측정색도를 계산합니다.
+        df['norm_p'] = df['제품명'].str.replace(r"\s+", "", regex=True).str.lower()
+        df['norm_e'] = df['생산설비'].str.replace(r"\s+", "", regex=True).str.lower()
+        chronological_df = df.sort_values(
+            by=['norm_p', 'norm_e', '생산일', '입력일시', '고유번호'],
+            ascending=[True, True, True, True, True],
+            kind='mergesort',
+        ).copy()
+        previous_group = chronological_df.groupby(['norm_p', 'norm_e'], sort=False)
+        chronological_df['이전 최종생산일자'] = previous_group['생산일'].shift(1)
+        chronological_df['이전 최종생산 색도값'] = previous_group['측정색도'].shift(1)
+
+        # 화면의 기존 순서대로 최신 생산일을 위에 둡니다.
+        df = chronological_df.sort_values(
+            by=['생산일', '입력일시', '고유번호'],
+            ascending=[False, False, False],
+            kind='mergesort',
+        ).reset_index(drop=True)
 
         th_df = pd.read_sql_query("SELECT product_name, effective_date FROM target_history WHERE effective_date NOT IN ('2000-01-01', '2024-04-11', '')", conn.connection)
         target_change_first_ids = set()
@@ -671,9 +687,6 @@ def load_from_db():
             df.loc[mask, '특이사항'] = "[기준값 변경 후 첫 생산 🔔] " + df.loc[mask, '특이사항']
 
         # 제품명과 설비명 띄어쓰기 무시하고 역사상 첫 배치 찾기
-        df['norm_p'] = df['제품명'].str.replace(" ", "").str.lower()
-        df['norm_e'] = df['생산설비'].str.replace(" ", "").str.lower()
-        
         f_idx = df.groupby(['norm_p', 'norm_e']).tail(1).index
         df.loc[f_idx, '특이사항'] = "[설비 첫 배치 🚀] " + df.loc[f_idx, '특이사항']
         
@@ -684,7 +697,7 @@ def load_from_db():
         df.loc[l_idx, '특이사항'] = "[마지막 배치 🏁] " + df.loc[l_idx, '특이사항']
         
         df['특이사항'] = df['특이사항'].str.strip()
-        return df[['생산일', '제품명', '생산설비', '배출방식', '사일로번호', '측정색도', '오차', '기준색도', '작업자', '투입량', '판정', '확인여부', '특이사항', '입력일시', '고유번호']]
+        return df[['생산일', '제품명', '생산설비', '배출방식', '사일로번호', '측정색도', '오차', '기준색도', '작업자', '투입량', '판정', '확인여부', '특이사항', '이전 최종생산일자', '이전 최종생산 색도값', '입력일시', '고유번호']]
     finally:
         conn.close()
 
@@ -1845,6 +1858,12 @@ if not ddf.empty:
     page_df = ddf.iloc[start_idx:end_idx].copy()
     
     mdf = page_df.drop(columns=['확인여부'], errors='ignore')
+    if '이전 최종생산일자' in mdf.columns:
+        mdf['이전 최종생산일자'] = mdf['이전 최종생산일자'].fillna('').astype(str)
+    if '이전 최종생산 색도값' in mdf.columns:
+        mdf['이전 최종생산 색도값'] = mdf['이전 최종생산 색도값'].apply(
+            lambda value: '' if pd.isna(value) else f"{float(value):.1f}"
+        )
     
     sdf = mdf.style.format({"측정색도":"{:.1f}", "기준색도":"{:.1f}", "오차":"{:.1f}"}, na_rep="-") \
                    .apply(hl_eq, subset=['생산설비']) \
